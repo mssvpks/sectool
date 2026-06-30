@@ -5,9 +5,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     app_name: str = "SecTool API"
-    database_url: str = "postgresql+psycopg://sectool:sectool@localhost:5432/sectool"
+    database_url: str = "postgresql+psycopg://sectool:sectool@192.168.136.172:5432/sectool"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     secret_key: str = "dev-secret-change-before-production"
+    encryption_key: str = ""
+    audit_script_path: str = "../../cis-auditor/scripts/cis_audit_linux.sh"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

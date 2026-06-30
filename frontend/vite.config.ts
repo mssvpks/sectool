@@ -6,4 +6,19 @@ export default defineConfig({
   server: {
     port: 5173,
   },
+  build: {
+    chunkSizeWarningLimit: 600,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          // React core
+          "vendor-react": ["react", "react-dom"],
+          // Charts
+          "vendor-charts": ["recharts"],
+          // Icons (large library)
+          "vendor-icons": ["lucide-react"],
+        },
+      },
+    },
+  },
 });

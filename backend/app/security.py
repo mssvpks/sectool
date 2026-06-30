@@ -7,14 +7,14 @@ import secrets
 import time
 from typing import Any
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.database import get_db
-from app.models import User
+from app.models import ApiKey, User
 
 
 bearer = HTTPBearer(auto_error=False)
@@ -83,8 +83,22 @@ def decode_access_token(token: str) -> dict[str, Any]:
 
 def current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     db: Session = Depends(get_db),
 ) -> User:
+    if x_api_key:
+        from datetime import datetime, timezone
+        key_hash = hashlib.sha256(x_api_key.encode()).hexdigest()
+        api_key = db.scalar(select(ApiKey).where(ApiKey.key_hash == key_hash, ApiKey.is_active.is_(True)))
+        if api_key:
+            if api_key.expires_at and api_key.expires_at < datetime.now(timezone.utc):
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="API key expired")
+            user = db.scalar(select(User).where(User.email == api_key.created_by, User.is_active.is_(True)))
+            if user:
+                api_key.last_used_at = datetime.now(timezone.utc)
+                db.commit()
+                return user
+
     if credentials is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
     data = decode_access_token(credentials.credentials)
@@ -94,9 +108,19 @@ def current_user(
     return user
 
 
+_ROLE_HIERARCHY: dict[str, int] = {"Analyst": 1, "Admin": 2, "Superadmin": 3}
+
+
 def require_role(*roles: str):
+    """Hierarchical role check: Superadmin > Admin > Analyst.
+    Passing multiple roles (e.g. "Admin", "Analyst") sets the minimum required
+    level to the lowest listed role — any user at or above that level is allowed.
+    """
+    min_required = min((_ROLE_HIERARCHY.get(r, 99) for r in roles), default=0)
+
     def dependency(user: User = Depends(current_user)) -> User:
-        if user.role not in roles:
+        user_level = _ROLE_HIERARCHY.get(user.role, 0)
+        if user_level < min_required:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient role")
         return user
 

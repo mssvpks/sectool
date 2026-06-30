@@ -1,0 +1,19 @@
+# SecTool Endpoint Agent — Python dependencies
+#
+# Core: the agent uses only stdlib (urllib, json, hashlib, math, socket, etc.)
+# No pip packages are strictly required; the agent runs in simulation mode
+# without any of the optional packages below.
+#
+# Install all optionals for full data collection on a managed endpoint:
+#   pip install -r requirements.txt
+
+# ─── Optional: real system metrics ─────────────────────────────────────────
+psutil>=6.0.0           # CPU / memory / disk / process list / network connections
+
+# ─── Optional: Windows-only (Event Log + USB) ───────────────────────────────
+# Uncomment on Windows hosts:
+# pywin32>=307          # Windows Security Event Log (AD events 4624/4625/4740…)
+# wmi>=1.5.1            # USB device enumeration via WMI
+
+# ─── Optional: real-time File Integrity Monitoring ─────────────────────────
+watchdog>=4.0.0         # inotify/FSEvents/ReadDirectoryChangesW FIM

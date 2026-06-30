@@ -1,0 +1,25 @@
+# Optional Python packages — install for full feature parity
+# These are NOT required to run the application; missing packages fall back
+# to simulated/degraded behaviour with a startup warning.
+
+# CrowdStrike YARA rule engine — POST /api/cs/yara/scan
+# Compilation requires a C compiler + yara headers.
+# Windows: install Visual C++ Build Tools first.
+# Linux:   apt install libyara-dev  (Debian/Ubuntu)
+#          yum install yara-devel   (RHEL/CentOS)
+yara-python>=4.5.0
+
+# ─── External CLI tools (not pip-installable) ───────────────────────────────
+# Install these system-wide and ensure they are on PATH:
+#
+#   nmap     https://nmap.org/download          (network scanner)
+#            Used by: POST /api/qualys/network-scans/{id}/run
+#
+#   nuclei   https://github.com/projectdiscovery/nuclei/releases
+#            Used by: POST /api/qualys/dast-scans/{id}/run
+#
+#   trivy    https://github.com/aquasecurity/trivy/releases
+#            Used by: POST /api/qualys/container-scans/{id}/run
+#
+# All three fall back to seeded simulated data when not installed.
+# GET /api/qualys/tool-status shows live availability at runtime.

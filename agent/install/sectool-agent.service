@@ -1,0 +1,36 @@
+[Unit]
+Description=SecTool Endpoint Agent
+Documentation=https://github.com/datalinksoftware/sectool
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sectool-agent
+Group=sectool-agent
+WorkingDirectory=/opt/sectool-agent
+
+# Edit SECTOOL_API and SECTOOL_TOKEN before deploying
+Environment="SECTOOL_API=http://sectool-backend:8000"
+Environment="SECTOOL_TOKEN=agt_REPLACE_WITH_ENROLLMENT_TOKEN"
+Environment="SECTOOL_INTERVAL=30"
+
+ExecStart=/opt/sectool-agent/venv/bin/python /opt/sectool-agent/simulator.py \
+    --api ${SECTOOL_API} \
+    --token ${SECTOOL_TOKEN} \
+    --interval ${SECTOOL_INTERVAL}
+
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sectool-agent
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/sectool-agent
+
+[Install]
+WantedBy=multi-user.target
