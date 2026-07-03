@@ -55,6 +55,24 @@ def override_get_db():
 
 app.dependency_overrides[get_db] = override_get_db
 
+# --------------------------------------------------------------------------- #
+# Background tasks (CIS audit threads, schedulers, workflow/scan executors)
+# create their own sessions via SessionLocal instead of the get_db dependency.
+# Rebind SessionLocal to the SQLite testing factory in app.database (covers
+# lazy `from app.database import SessionLocal` inside functions) and in every
+# module that imported the name at module load — otherwise those code paths
+# hit the real PostgreSQL and hang on connection timeouts.
+# --------------------------------------------------------------------------- #
+import app.database as _app_database          # noqa: E402
+import app.cis_auditor as _cis_auditor        # noqa: E402
+import app.cis_router as _cis_router          # noqa: E402
+import app.cis_scheduler as _cis_scheduler    # noqa: E402
+import app.scan_router as _scan_router        # noqa: E402
+import app.workflow_router as _workflow_router  # noqa: E402
+
+for _mod in (_app_database, _cis_auditor, _cis_router, _cis_scheduler, _scan_router, _workflow_router):
+    _mod.SessionLocal = TestingSessionLocal
+
 
 # --------------------------------------------------------------------------- #
 # One-time DB setup (session scope)

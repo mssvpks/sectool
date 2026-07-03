@@ -3,47 +3,23 @@ test_crowdstrike.py — CrowdStrike parity routes: YARA rules, identity event in
 ransomware indicators, and device control policies.
 
 Routes live under /api/cs/ (crowdstrike_router).
-
-NOTE: The crowdstrike_router contains a known bug where `_org(user)` calls
-`user.get("organization_id", 1)` but `user` is a SQLAlchemy ORM object (not a
-dict), so it does not have a `.get()` method.  Routes that pass through
-`_org(user)` or `user.get("email", ...)` will raise an AttributeError at
-runtime.  Tests for those routes assert either a 500 (unhandled exception) or
-the expected success code after the bug is fixed.  Tests marked with
-`pytest.mark.xfail` will pass once the bug is corrected.
 """
-
-import pytest
 
 
 # ── YARA rule tests ───────────────────────────────────────────────────────────
 
 class TestYaraRules:
-    """
-    Tests for GET /api/cs/yara/rules, POST, PATCH, DELETE.
-
-    All four routes use `_org(user)` which calls `user.get(...)` on a
-    SQLAlchemy User object → AttributeError → 500 until the bug is fixed.
-    Tests are marked xfail so the suite stays green; remove xfail once fixed.
-    """
+    """Tests for GET /api/cs/yara/rules, POST, PATCH, DELETE."""
 
     RULE_TEXT = (
         'rule TestRule { strings: $a = "malware" condition: $a }'
     )
 
-    @pytest.mark.xfail(
-        reason="crowdstrike_router uses user.get() on ORM object — AttributeError",
-        strict=False,
-    )
     def test_list_yara_rules(self, client, auth_headers):
         resp = client.get("/api/cs/yara/rules", headers=auth_headers)
         assert resp.status_code == 200
         assert isinstance(resp.json(), list)
 
-    @pytest.mark.xfail(
-        reason="crowdstrike_router uses user.get() on ORM object — AttributeError",
-        strict=False,
-    )
     def test_create_yara_rule(self, client, auth_headers):
         payload = {
             "name": "CI Test YARA Rule",
@@ -58,10 +34,6 @@ class TestYaraRules:
         data = resp.json()
         assert data["name"] == "CI Test YARA Rule"
 
-    @pytest.mark.xfail(
-        reason="crowdstrike_router uses user.get() on ORM object — AttributeError",
-        strict=False,
-    )
     def test_patch_yara_rule(self, client, auth_headers):
         # Create first
         create_resp = client.post(
@@ -85,10 +57,6 @@ class TestYaraRules:
         assert patch_resp.json()["severity"] == "high"
         assert patch_resp.json()["enabled"] is False
 
-    @pytest.mark.xfail(
-        reason="crowdstrike_router uses user.get() on ORM object — AttributeError",
-        strict=False,
-    )
     def test_delete_yara_rule_admin(self, client, auth_headers):
         create_resp = client.post(
             "/api/cs/yara/rules",
@@ -103,10 +71,6 @@ class TestYaraRules:
         )
         assert del_resp.status_code == 204
 
-    @pytest.mark.xfail(
-        reason="crowdstrike_router uses user.get() on ORM object — AttributeError",
-        strict=False,
-    )
     def test_delete_yara_rule_analyst_forbidden(self, client, analyst_headers):
         # DELETE requires Admin; Analyst should get 403
         resp = client.delete("/api/cs/yara/rules/1", headers=analyst_headers)
@@ -120,10 +84,6 @@ class TestYaraRules:
 # ── Identity event ingest ─────────────────────────────────────────────────────
 
 class TestIdentityEvents:
-    @pytest.mark.xfail(
-        reason="crowdstrike_router uses user.get() on ORM object — AttributeError",
-        strict=False,
-    )
     def test_ingest_identity_events(self, client, auth_headers):
         payload = {
             "events": [
@@ -144,10 +104,6 @@ class TestIdentityEvents:
         assert resp.status_code == 200
         assert resp.json()["ingested"] == 1
 
-    @pytest.mark.xfail(
-        reason="crowdstrike_router uses user.get() on ORM object — AttributeError",
-        strict=False,
-    )
     def test_list_identity_events(self, client, auth_headers):
         resp = client.get("/api/cs/identity/events", headers=auth_headers)
         assert resp.status_code == 200
@@ -161,10 +117,6 @@ class TestIdentityEvents:
 # ── Ransomware indicators ─────────────────────────────────────────────────────
 
 class TestRansomwareIndicators:
-    @pytest.mark.xfail(
-        reason="crowdstrike_router uses user.get() on ORM object — AttributeError",
-        strict=False,
-    )
     def test_list_ransomware_indicators(self, client, auth_headers):
         resp = client.get("/api/cs/ransomware/indicators", headers=auth_headers)
         assert resp.status_code == 200
@@ -178,19 +130,11 @@ class TestRansomwareIndicators:
 # ── Device control policies ───────────────────────────────────────────────────
 
 class TestDeviceControlPolicies:
-    @pytest.mark.xfail(
-        reason="crowdstrike_router uses user.get() on ORM object — AttributeError",
-        strict=False,
-    )
     def test_list_dc_policies(self, client, auth_headers):
         resp = client.get("/api/cs/device-control/policies", headers=auth_headers)
         assert resp.status_code == 200
         assert isinstance(resp.json(), list)
 
-    @pytest.mark.xfail(
-        reason="crowdstrike_router uses user.get() on ORM object — AttributeError",
-        strict=False,
-    )
     def test_create_dc_policy_admin(self, client, auth_headers):
         payload = {
             "name": "Block All USB Storage",
@@ -207,10 +151,6 @@ class TestDeviceControlPolicies:
         assert data["name"] == "Block All USB Storage"
         assert data["action"] == "block"
 
-    @pytest.mark.xfail(
-        reason="crowdstrike_router uses user.get() on ORM object — AttributeError",
-        strict=False,
-    )
     def test_create_dc_policy_analyst_forbidden(self, client, analyst_headers):
         payload = {"name": "Analyst Policy Attempt", "action": "block"}
         resp = client.post(
