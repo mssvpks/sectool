@@ -62,7 +62,7 @@ def delete_target(target_id: int, db: Session = Depends(get_db), user: User = De
 # ── Scan Results ──────────────────────────────────────────────────────────────
 
 @router.get("/results")
-def list_results(target_id: int | None = None, limit: int = 50,
+def list_results(target_id: int | None = None, limit: int = 50, skip: int = 0,
                  db: Session = Depends(get_db), user: User = Depends(_analyst)):
     q = select(ScanResult)
     if target_id:
@@ -73,7 +73,7 @@ def list_results(target_id: int | None = None, limit: int = 50,
             select(ScanTarget.id).where(ScanTarget.organization_id == user.organization_id)
         ).all()
         q = q.where(ScanResult.target_id.in_(target_ids))
-    results = db.scalars(q.order_by(ScanResult.started_at.desc()).limit(limit)).all()
+    results = db.scalars(q.order_by(ScanResult.started_at.desc()).offset(skip).limit(limit)).all()
     return [_result_out(r) for r in results]
 
 
@@ -266,14 +266,14 @@ def create_behavior_rule(payload: dict, db: Session = Depends(get_db), user: Use
 
 @router.get("/behavior/events")
 def list_behavior_events(asset_id: int | None = None, reviewed: bool | None = None,
-                         limit: int = 100, db: Session = Depends(get_db), user: User = Depends(_analyst)):
+                         limit: int = 100, skip: int = 0, db: Session = Depends(get_db), user: User = Depends(_analyst)):
     from app.models import BehaviorEvent
     q = select(BehaviorEvent).where(BehaviorEvent.organization_id == user.organization_id)
     if asset_id:
         q = q.where(BehaviorEvent.asset_id == asset_id)
     if reviewed is not None:
         q = q.where(BehaviorEvent.reviewed.is_(reviewed))
-    events = db.scalars(q.order_by(BehaviorEvent.created_at.desc()).limit(limit)).all()
+    events = db.scalars(q.order_by(BehaviorEvent.created_at.desc()).offset(skip).limit(limit)).all()
     return [_event_out(e) for e in events]
 
 

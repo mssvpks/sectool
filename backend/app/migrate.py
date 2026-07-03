@@ -18,6 +18,8 @@ MIGRATIONS = [
     "ALTER TABLE findings ADD COLUMN IF NOT EXISTS remediation_notes TEXT",
     "ALTER TABLE findings ADD COLUMN IF NOT EXISTS remediated_at    TIMESTAMPTZ",
     "ALTER TABLE findings ADD COLUMN IF NOT EXISTS verified_at      TIMESTAMPTZ",
+    # Phase 8 — Workflow execution engine
+    "ALTER TABLE workflow_instances ADD COLUMN IF NOT EXISTS last_error TEXT",
 ]
 
 

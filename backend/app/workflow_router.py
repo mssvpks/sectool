@@ -1,16 +1,17 @@
 """GRC Workflow engine, Business Continuity, and Vendor Questionnaires."""
 import json
 import logging
+import traceback
 from datetime import datetime, timezone, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.database import get_db
+from app.database import SessionLocal, get_db
 from app.models import (
-    BcpPlan, BcpScenario, User, VendorQuestionnaire,
-    WorkflowInstance, WorkflowTemplate,
+    BcpPlan, BcpScenario, Incident, User, VendorQuestionnaire,
+    WebhookConfig, WorkflowInstance, WorkflowTemplate,
 )
 from app.security import current_user, require_role
 
@@ -91,6 +92,25 @@ def list_instances(status: str | None = None, limit: int = 100,
     return [_inst_out(i) for i in instances]
 
 
+@router.get("/instances/{inst_id}")
+def get_instance(inst_id: int, db: Session = Depends(get_db), user: User = Depends(_analyst)):
+    inst = db.get(WorkflowInstance, inst_id)
+    if not inst or inst.organization_id != user.organization_id:
+        raise HTTPException(404)
+    out = _inst_out(inst)
+    # Enrich with template name and current step detail
+    if inst.template_id:
+        tmpl = db.get(WorkflowTemplate, inst.template_id)
+        if tmpl:
+            out["template_name"] = tmpl.name
+            template_steps = json.loads(tmpl.steps_json or "[]")
+            if 0 <= inst.current_step < len(template_steps):
+                out["current_step_detail"] = template_steps[inst.current_step]
+            else:
+                out["current_step_detail"] = None
+    return out
+
+
 @router.post("/instances", status_code=201)
 def create_instance(payload: dict, db: Session = Depends(get_db), user: User = Depends(_analyst)):
     template_id = payload.get("template_id")
@@ -126,14 +146,35 @@ def create_instance(payload: dict, db: Session = Depends(get_db), user: User = D
     return _inst_out(inst)
 
 
-@router.post("/instances/{inst_id}/advance")
-def advance_workflow(inst_id: int, payload: dict,
-                     db: Session = Depends(get_db), user: User = Depends(_analyst)):
+@router.post("/instances/{inst_id}/start")
+def start_workflow(inst_id: int, background_tasks: BackgroundTasks,
+                   db: Session = Depends(get_db), user: User = Depends(_analyst)):
+    """Start execution from step 0, running all automated steps."""
     inst = db.get(WorkflowInstance, inst_id)
     if not inst or inst.organization_id != user.organization_id:
         raise HTTPException(404)
-    if inst.status != "active":
-        raise HTTPException(400, "Workflow is not active")
+    if inst.status in ("completed", "failed"):
+        raise HTTPException(400, f"Workflow already {inst.status}")
+
+    inst.current_step = 0
+    inst.status = "running"
+    inst.last_error = None
+    db.commit()
+
+    background_tasks.add_task(_execute_current_step, inst_id, inst.organization_id)
+    db.refresh(inst)
+    return _inst_out(inst)
+
+
+@router.post("/instances/{inst_id}/advance")
+def advance_workflow(inst_id: int, payload: dict, background_tasks: BackgroundTasks,
+                     db: Session = Depends(get_db), user: User = Depends(_analyst)):
+    """Mark the current step done (with optional comment/action) and execute the next step."""
+    inst = db.get(WorkflowInstance, inst_id)
+    if not inst or inst.organization_id != user.organization_id:
+        raise HTTPException(404)
+    if inst.status not in ("active", "running", "pending"):
+        raise HTTPException(400, f"Workflow is not active (status={inst.status})")
 
     steps_state = json.loads(inst.steps_state_json or "[]")
     current = inst.current_step
@@ -144,21 +185,204 @@ def advance_workflow(inst_id: int, payload: dict,
         steps_state[current]["completed_by"] = user.email
         steps_state[current]["completed_at"] = datetime.now(timezone.utc).isoformat()
 
+    if payload.get("action") == "rejected":
+        inst.status = "cancelled"
+        inst.steps_state_json = json.dumps(steps_state)
+        db.commit()
+        return _inst_out(inst)
+
     next_step = current + 1
     if next_step >= len(steps_state):
         inst.status = "completed"
         inst.completed_at = datetime.now(timezone.utc)
-    else:
-        inst.current_step = next_step
-        steps_state[next_step]["status"] = "in_progress"
-        _send_step_notification(inst, next_step, db)
+        inst.steps_state_json = json.dumps(steps_state)
+        db.commit()
+        return _inst_out(inst)
 
-    if payload.get("action") == "rejected":
-        inst.status = "cancelled"
-
+    inst.current_step = next_step
+    steps_state[next_step]["status"] = "in_progress"
+    inst.status = "running"
+    inst.last_error = None
     inst.steps_state_json = json.dumps(steps_state)
     db.commit()
+
+    background_tasks.add_task(_execute_current_step, inst_id, inst.organization_id)
+    db.refresh(inst)
     return _inst_out(inst)
+
+
+# ── Step Execution Engine ─────────────────────────────────────────────────────
+
+def _execute_current_step(inst_id: int, organization_id: int) -> None:
+    """Background task: execute the current template step for the given instance."""
+    db = SessionLocal()
+    try:
+        inst = db.get(WorkflowInstance, inst_id)
+        if not inst:
+            return
+
+        # Load template steps (execution definitions)
+        if not inst.template_id:
+            # No template — nothing to auto-execute; mark active for manual advance
+            inst.status = "active"
+            db.commit()
+            return
+
+        tmpl = db.get(WorkflowTemplate, inst.template_id)
+        if not tmpl:
+            inst.status = "active"
+            db.commit()
+            return
+
+        template_steps = json.loads(tmpl.steps_json or "[]")
+        step_index = inst.current_step
+
+        if step_index >= len(template_steps):
+            # All steps done
+            inst.status = "completed"
+            inst.completed_at = datetime.now(timezone.utc)
+            db.commit()
+            return
+
+        step = template_steps[step_index]
+        step_type = step.get("type", "").lower()
+        step_name = step.get("name", f"Step {step_index + 1}")
+        params = step.get("params", {})
+
+        logger.info("Executing workflow %d step %d type=%s name=%s", inst_id, step_index, step_type, step_name)
+
+        try:
+            if step_type == "notify":
+                _exec_notify(inst, step, params, organization_id, db)
+            elif step_type == "create_ticket":
+                _exec_create_ticket(inst, step, params, organization_id, db)
+            elif step_type == "email":
+                _exec_email(inst, step, params, db)
+            elif step_type == "update_status":
+                _exec_update_status(inst, step, params, db)
+            else:
+                logger.info("Workflow %d: unknown step type %r — skipping", inst_id, step_type)
+
+            # Mark step completed in steps_state
+            steps_state = json.loads(inst.steps_state_json or "[]")
+            if step_index < len(steps_state):
+                steps_state[step_index]["status"] = "completed"
+                steps_state[step_index]["completed_at"] = datetime.now(timezone.utc).isoformat()
+                inst.steps_state_json = json.dumps(steps_state)
+
+            # Advance to next step or mark completed
+            next_index = step_index + 1
+            if next_index >= len(template_steps):
+                inst.status = "completed"
+                inst.completed_at = datetime.now(timezone.utc)
+                logger.info("Workflow %d completed all %d steps", inst_id, len(template_steps))
+            else:
+                inst.current_step = next_index
+                inst.status = "active"
+                steps_state = json.loads(inst.steps_state_json or "[]")
+                if next_index < len(steps_state):
+                    steps_state[next_index]["status"] = "in_progress"
+                    inst.steps_state_json = json.dumps(steps_state)
+                logger.info("Workflow %d advanced to step %d, awaiting next advance", inst_id, next_index)
+                _send_step_notification(inst, next_index, db)
+
+            db.commit()
+
+        except Exception as exc:
+            logger.error("Workflow %d step %d failed: %s", inst_id, step_index, exc)
+            logger.debug(traceback.format_exc())
+            inst.status = "failed"
+            inst.last_error = f"Step {step_index} ({step_name}): {exc}"
+            db.commit()
+
+    except Exception as exc:
+        logger.error("Workflow execution task crashed for inst %d: %s", inst_id, exc)
+        try:
+            inst = db.get(WorkflowInstance, inst_id)
+            if inst:
+                inst.status = "failed"
+                inst.last_error = str(exc)
+                db.commit()
+        except Exception:
+            pass
+    finally:
+        db.close()
+
+
+def _exec_notify(inst: WorkflowInstance, step: dict, params: dict,
+                 organization_id: int, db: Session) -> None:
+    """POST to all enabled webhook URLs for the org with the step params as body."""
+    from app.notification_service import send_webhook, _decrypt_secret
+    webhooks = db.scalars(
+        select(WebhookConfig).where(
+            WebhookConfig.organization_id == organization_id,
+            WebhookConfig.enabled.is_(True),
+        )
+    ).all()
+
+    if not webhooks:
+        logger.info("Workflow notify step: no webhooks configured for org %d", organization_id)
+        return
+
+    payload = {
+        "event": "workflow_notify",
+        "workflow_id": inst.id,
+        "workflow_title": inst.title,
+        "step_name": step.get("name", ""),
+        **params,
+    }
+    for wh in webhooks:
+        secret = _decrypt_secret(wh.secret)
+        send_webhook(wh.url, payload, secret)
+        logger.info("Workflow %d notify sent to %s", inst.id, wh.url)
+
+
+def _exec_create_ticket(inst: WorkflowInstance, step: dict, params: dict,
+                        organization_id: int, db: Session) -> None:
+    """Create a new Incident record from step params."""
+    title = params.get("title") or f"[Workflow] {inst.title}"
+    severity = params.get("severity", "medium").capitalize()
+    description = params.get("description") or f"Auto-created by workflow '{inst.title}' step '{step.get('name', '')}'"
+
+    ticket = Incident(
+        organization_id=organization_id,
+        title=title,
+        severity=severity,
+        status="Open",
+        owner="SOC",
+        summary=description,
+    )
+    db.add(ticket)
+    db.flush()  # get the id without committing yet
+    logger.info("Workflow %d created incident #%d: %s", inst.id, ticket.id, title)
+
+
+def _exec_email(inst: WorkflowInstance, step: dict, params: dict, db: Session) -> None:
+    """Send an email via the configured SMTP, or log if not configured."""
+    from app.notification_service import send_alert_email
+    subject = params.get("subject") or f"Workflow: {inst.title} — {step.get('name', '')}"
+    body = params.get("body") or (
+        f"Workflow: {inst.title}\n"
+        f"Step: {step.get('name', '')}\n"
+        f"Trigger: {inst.trigger_ref or inst.trigger_type}\n"
+    )
+    to_email = params.get("to") or params.get("email")
+    send_alert_email(subject=subject, body=body, to_email=to_email)
+    logger.info("Workflow %d email step executed: subject=%s", inst.id, subject)
+
+
+def _exec_update_status(inst: WorkflowInstance, step: dict, params: dict, db: Session) -> None:
+    """Update the instance's own status/step fields from params."""
+    if "status" in params:
+        new_status = params["status"]
+        # Guard against completing or failing via this step — those are controlled by the engine
+        if new_status not in ("active", "running", "escalated"):
+            logger.info("Workflow %d update_status step: ignoring restricted status %r", inst.id, new_status)
+        else:
+            inst.status = new_status
+    if "current_step" in params:
+        inst.current_step = int(params["current_step"])
+    logger.info("Workflow %d update_status step applied params=%s", inst.id, params)
 
 
 def _send_step_notification(inst: WorkflowInstance, step_index: int, db):
@@ -350,6 +574,7 @@ def _inst_out(i: WorkflowInstance) -> dict:
         "trigger_type": i.trigger_type, "trigger_ref": i.trigger_ref,
         "status": i.status, "current_step": i.current_step,
         "steps_state": json.loads(i.steps_state_json or "[]"),
+        "last_error": i.last_error,
         "created_by": i.created_by,
         "started_at": i.started_at.isoformat() if i.started_at else None,
         "due_at": i.due_at.isoformat() if i.due_at else None,

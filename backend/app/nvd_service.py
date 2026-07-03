@@ -1,10 +1,15 @@
 """NVD CVE API v2 integration with local DB caching, risk scoring, and CISA KEV sync."""
+import asyncio
 import json
 import logging
+import os
 import urllib.request
 import urllib.error
+import urllib.parse
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
+import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -16,6 +21,14 @@ NVD_API = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 NVD_MODIFIED_API = "https://services.nvd.nist.gov/rest/json/cves/2.0?lastModStartDate={start}&lastModEndDate={end}&resultsPerPage=100"
 CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 CACHE_TTL_DAYS = 7
+
+# In-memory sync status tracker (no extra DB table needed)
+_sync_status: dict[str, Any] = {
+    "last_sync_at": None,
+    "last_synced_count": 0,
+    "last_updated_findings": 0,
+    "in_progress": False,
+}
 
 # SLA days by severity
 SLA_DAYS = {"Critical": 7, "High": 30, "Medium": 90, "Low": 180}
@@ -205,7 +218,6 @@ def sync_nvd_recent(db: Session, days_back: int = 3) -> dict:
         end=urllib.parse.quote(now.strftime(fmt)),
     )
     try:
-        import urllib.parse
         req = urllib.request.Request(url, headers={"User-Agent": "SecTool/0.3"})
         with urllib.request.urlopen(req, timeout=20) as resp:
             data = json.loads(resp.read())
@@ -241,5 +253,161 @@ def sync_nvd_recent(db: Session, days_back: int = 3) -> dict:
     return {"new": new_count, "updated": updated_count}
 
 
-# make urllib.parse importable at module level for sync_nvd_recent
-import urllib.parse  # noqa: E402
+def get_sync_status() -> dict:
+    """Return the current in-memory CVE feed sync status."""
+    return {
+        "last_sync_at": _sync_status["last_sync_at"],
+        "last_synced_count": _sync_status["last_synced_count"],
+        "last_updated_findings": _sync_status["last_updated_findings"],
+        "in_progress": _sync_status["in_progress"],
+    }
+
+
+async def sync_nvd_feed(db: Session, days_back: int = 7, organization_id: int | None = None) -> dict:
+    """Pull CVEs published in the last `days_back` days from NVD 2.0 API,
+    upsert into CveCache, and enrich matching Finding records with CVSS scores.
+
+    Rate limits (without API key): 5 req / 30s → 6 s sleep between pages.
+    Rate limits (with NVD_API_KEY): 50 req / 30s → no mandatory sleep needed.
+    """
+    global _sync_status
+    _sync_status["in_progress"] = True
+
+    nvd_api_key = os.environ.get("NVD_API_KEY", "")
+    # NVD 2.0 requires ISO 8601 with timezone offset, e.g. 2024-01-01T00:00:00.000+00:00
+    now = datetime.now(timezone.utc)
+    start = now - timedelta(days=days_back)
+    # Format: YYYY-MM-DDTHH:MM:SS.000+00:00
+    def _fmt_nvd_date(dt: datetime) -> str:
+        return dt.strftime("%Y-%m-%dT%H:%M:%S.000+00:00")
+
+    pub_start = _fmt_nvd_date(start)
+    pub_end = _fmt_nvd_date(now)
+
+    results_per_page = 2000
+    start_index = 0
+    total_results = None
+    synced = 0
+    fetch_error = None
+
+    headers = {"User-Agent": "SecTool/0.3"}
+    if nvd_api_key:
+        headers["apiKey"] = nvd_api_key
+
+    fetched_cve_ids: list[str] = []
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            while True:
+                params: dict[str, Any] = {
+                    "pubStartDate": pub_start,
+                    "pubEndDate": pub_end,
+                    "resultsPerPage": results_per_page,
+                    "startIndex": start_index,
+                }
+                if nvd_api_key:
+                    params["apiKey"] = nvd_api_key
+
+                logger.info(
+                    "NVD feed sync: fetching startIndex=%d (days_back=%d)", start_index, days_back
+                )
+                resp = await client.get(NVD_API, params=params, headers=headers)
+                resp.raise_for_status()
+                data = resp.json()
+
+                if total_results is None:
+                    total_results = data.get("totalResults", 0)
+                    logger.info("NVD feed sync: totalResults=%d", total_results)
+
+                vulnerabilities = data.get("vulnerabilities", [])
+                fetch_ts = datetime.now(timezone.utc)
+
+                for entry in vulnerabilities:
+                    cve_data = entry.get("cve", {})
+                    cve_id = cve_data.get("id", "")
+                    if not cve_id:
+                        continue
+
+                    parsed = _parse_nvd(cve_data)
+                    cached: CveCache | None = db.get(CveCache, cve_id)
+                    if cached:
+                        for k, v in parsed.items():
+                            setattr(cached, k, v)
+                        cached.raw_json = json.dumps(cve_data)
+                        cached.fetched_at = fetch_ts
+                    else:
+                        cached = CveCache(
+                            cve_id=cve_id,
+                            raw_json=json.dumps(cve_data),
+                            fetched_at=fetch_ts,
+                            **parsed,
+                        )
+                        db.add(cached)
+
+                    fetched_cve_ids.append(cve_id)
+                    synced += 1
+
+                # Commit this page's worth of data
+                try:
+                    db.commit()
+                except Exception as commit_exc:
+                    db.rollback()
+                    logger.error("NVD feed commit failed at page startIndex=%d: %s", start_index, commit_exc)
+
+                start_index += len(vulnerabilities)
+                # Check if we've fetched everything
+                if start_index >= (total_results or 0) or not vulnerabilities:
+                    break
+
+                # Rate-limit sleep between paginated requests
+                if nvd_api_key:
+                    # 50 req/30s — no mandatory sleep, but be polite
+                    pass
+                else:
+                    # 5 req/30s — 6s between requests
+                    logger.debug("NVD rate-limit: sleeping 6s before next page")
+                    await asyncio.sleep(6)
+
+    except httpx.HTTPStatusError as exc:
+        fetch_error = f"HTTP {exc.response.status_code}: {exc.response.text[:200]}"
+        logger.error("NVD feed sync HTTP error: %s", fetch_error)
+    except Exception as exc:
+        fetch_error = str(exc)
+        logger.error("NVD feed sync failed: %s", exc)
+
+    # Enrich findings for the org whose CVE IDs match newly synced entries
+    updated_findings = 0
+    if fetched_cve_ids:
+        try:
+            stmt = select(Finding).where(Finding.cve.in_(fetched_cve_ids))
+            if organization_id is not None:
+                from app.models import Asset
+                stmt = stmt.join(Asset, Finding.asset_id == Asset.id).where(
+                    Asset.organization_id == organization_id
+                )
+            findings = db.scalars(stmt).all()
+
+            for f in findings:
+                cached = db.get(CveCache, f.cve)
+                if cached and cached.cvss_v3 is not None:
+                    f.cvss = cached.cvss_v3
+                    updated_findings += 1
+
+            if updated_findings:
+                db.commit()
+        except Exception as enrich_exc:
+            db.rollback()
+            logger.error("Finding enrichment failed: %s", enrich_exc)
+
+    # Update in-memory status
+    _sync_status["last_sync_at"] = datetime.now(timezone.utc).isoformat()
+    _sync_status["last_synced_count"] = synced
+    _sync_status["last_updated_findings"] = updated_findings
+    _sync_status["in_progress"] = False
+
+    result: dict[str, Any] = {"synced": synced, "updated_findings": updated_findings}
+    if fetch_error:
+        result["error"] = fetch_error
+    logger.info("NVD feed sync complete: synced=%d, updated_findings=%d", synced, updated_findings)
+    return result
+

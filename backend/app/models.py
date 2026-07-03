@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -45,7 +45,7 @@ class Asset(Base):
     environment: Mapped[str] = mapped_column(String(40), default="Production")
     criticality: Mapped[str] = mapped_column(String(20), default="Medium")
     agent_status: Mapped[str] = mapped_column(String(20), default="Unknown")
-    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     organization: Mapped[Organization] = relationship(back_populates="assets")
@@ -64,7 +64,7 @@ class TelemetryPoint(Base):
     disk_percent: Mapped[float] = mapped_column(Float)
     process_count: Mapped[int] = mapped_column(Integer)
     network_connections: Mapped[int] = mapped_column(Integer)
-    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
 
     asset: Mapped[Asset] = relationship(back_populates="telemetry")
 
@@ -77,7 +77,7 @@ class Finding(Base):
     cve: Mapped[str] = mapped_column(String(40), index=True)
     package_name: Mapped[str] = mapped_column(String(120))
     severity: Mapped[str] = mapped_column(String(20), index=True)
-    cvss: Mapped[float] = mapped_column(Float)
+    cvss: Mapped[float] = mapped_column(Float, index=True)
     status: Mapped[str] = mapped_column(String(20), default="Open", index=True)
     description: Mapped[str] = mapped_column(Text)
     detected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -97,6 +97,10 @@ class Finding(Base):
 
 class Alert(Base):
     __tablename__ = "alerts"
+    __table_args__ = (
+        Index("ix_alerts_org_severity", "organization_id", "severity"),
+        Index("ix_alerts_org_created_at", "organization_id", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
     organization_id: Mapped[int | None] = mapped_column(ForeignKey("organizations.id", ondelete="SET NULL"), nullable=True, index=True)
@@ -108,7 +112,7 @@ class Alert(Base):
     description: Mapped[str | None] = mapped_column(Text)
     details: Mapped[str | None] = mapped_column(Text)
     asset_hostname: Mapped[str | None] = mapped_column(String(120), index=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
 
 
 class AgentEnrollmentKey(Base):
@@ -153,17 +157,21 @@ class DetectionRule(Base):
 
 class Incident(Base):
     __tablename__ = "incidents"
+    __table_args__ = (
+        Index("ix_incidents_org_severity", "organization_id", "severity"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
     organization_id: Mapped[int | None] = mapped_column(ForeignKey("organizations.id", ondelete="SET NULL"), nullable=True, index=True, default=1)
     title: Mapped[str] = mapped_column(String(180))
-    severity: Mapped[str] = mapped_column(String(20), default="Medium")
+    severity: Mapped[str] = mapped_column(String(20), default="Medium", index=True)
     status: Mapped[str] = mapped_column(String(30), default="Open")
     owner: Mapped[str] = mapped_column(String(120), default="SOC")
     summary: Mapped[str] = mapped_column(Text)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
+    external_ref_json: Mapped[str | None] = mapped_column(Text)                # e.g. {"jira_issue_key": "SEC-42", "servicenow_sys_id": "abc123"}
     timeline: Mapped[list["IncidentTimeline"]] = relationship("IncidentTimeline", back_populates="incident", cascade="all, delete-orphan")
 
 
@@ -329,12 +337,15 @@ class CisHost(Base):
 
 class CisAudit(Base):
     __tablename__ = "cis_audits"
+    __table_args__ = (
+        Index("ix_cis_audits_host_status", "host_id", "status"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
-    host_id: Mapped[int] = mapped_column(ForeignKey("cis_hosts.id", ondelete="CASCADE"), nullable=False)
+    host_id: Mapped[int] = mapped_column(ForeignKey("cis_hosts.id", ondelete="CASCADE"), nullable=False, index=True)
     started_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
-    status: Mapped[str] = mapped_column(String(20), default="running")
+    status: Mapped[str] = mapped_column(String(20), default="running", index=True)
     total: Mapped[int] = mapped_column(Integer, default=0)
     passed: Mapped[int] = mapped_column(Integer, default=0)
     failed: Mapped[int] = mapped_column(Integer, default=0)
@@ -703,6 +714,10 @@ class DiscoveredHost(Base):
 
 class LogEntry(Base):
     __tablename__ = "log_entries"
+    __table_args__ = (
+        Index("ix_log_entries_org_level", "organization_id", "level"),
+        Index("ix_log_entries_org_timestamp", "organization_id", "timestamp"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
     organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
@@ -1055,9 +1070,10 @@ class WorkflowInstance(Base):
     title: Mapped[str] = mapped_column(String(300))
     trigger_type: Mapped[str] = mapped_column(String(40))
     trigger_ref: Mapped[str | None] = mapped_column(String(100))            # e.g. risk_id:42
-    status: Mapped[str] = mapped_column(String(20), default="active")       # active|completed|cancelled|escalated
+    status: Mapped[str] = mapped_column(String(20), default="active")       # active|running|completed|failed|cancelled|escalated
     current_step: Mapped[int] = mapped_column(Integer, default=0)
     steps_state_json: Mapped[str] = mapped_column(Text, default="[]")       # [{step, assignee, status, comment, completed_at}]
+    last_error: Mapped[str | None] = mapped_column(Text)                    # populated on execution failure
     created_by: Mapped[str] = mapped_column(String(160))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -1494,7 +1510,8 @@ class OncallPage(Base):
     severity: Mapped[str] = mapped_column(String(20), default="critical")
     body: Mapped[str | None] = mapped_column(Text)
     notified_user: Mapped[str | None] = mapped_column(String(160))
-    status: Mapped[str] = mapped_column(String(20), default="fired")               # fired|acknowledged|resolved
+    status: Mapped[str] = mapped_column(String(20), default="fired")               # fired|triggered|acknowledged|resolved
+    escalation_level: Mapped[int] = mapped_column(Integer, default=0)              # current step index within the policy
     acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

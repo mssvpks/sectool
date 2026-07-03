@@ -95,6 +95,7 @@ def list_fim(
     asset_id: int | None = None,
     event_type: str = "",
     limit: int = 100,
+    skip: int = 0,
     db: Session = Depends(get_db),
     user: User = Depends(current_user),
 ):
@@ -104,7 +105,7 @@ def list_fim(
         .join(Asset, FimEvent.asset_id == Asset.id)
         .where(FimEvent.asset_id.in_(org_assets))
         .order_by(desc(FimEvent.captured_at))
-        .limit(limit)
+        .offset(skip).limit(limit)
     )
     if asset_id:
         stmt = stmt.where(FimEvent.asset_id == asset_id)
@@ -199,6 +200,7 @@ def _ioc_out(i: ThreatIOC) -> dict:
 def list_threats(
     reviewed: bool | None = None,
     limit: int = 100,
+    skip: int = 0,
     db: Session = Depends(get_db),
     user: User = Depends(current_user),
 ):
@@ -209,7 +211,7 @@ def list_threats(
         .join(Asset, ThreatHit.asset_id == Asset.id)
         .where(ThreatHit.asset_id.in_(org_assets))
         .order_by(desc(ThreatHit.matched_at))
-        .limit(limit)
+        .offset(skip).limit(limit)
     )
     if reviewed is not None:
         stmt = stmt.where(ThreatHit.reviewed.is_(reviewed))

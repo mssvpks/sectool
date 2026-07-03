@@ -2,7 +2,7 @@
 import logging
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy import desc, func, select
 from sqlalchemy.sql.expression import literal
 from sqlalchemy.orm import Session
@@ -61,7 +61,7 @@ def list_findings(
     assigned_to: str | None = None,
     sla: str | None = None,
     limit: int = 100,
-    offset: int = 0,
+    skip: int = 0,
     db: Session = Depends(get_db),
     user: User = Depends(current_user),
 ):
@@ -77,7 +77,7 @@ def list_findings(
     if assigned_to:
         stmt = stmt.where(Finding.assigned_to == assigned_to)
 
-    stmt = stmt.order_by(desc(func.coalesce(Finding.risk_score, -1)), desc(Finding.cvss)).offset(offset).limit(limit)
+    stmt = stmt.order_by(desc(func.coalesce(Finding.risk_score, -1)), desc(Finding.cvss)).offset(skip).limit(limit)
     rows = db.execute(stmt).all()
 
     results = [_finding_out(f, a) for f, a in rows]
@@ -257,13 +257,40 @@ def enrich_findings(
 
 # ── CVE feed sync ─────────────────────────────────────────────────────────────
 
-@router.post("/cve/sync")
-def sync_cve_feeds(db: Session = Depends(get_db), user: User = Depends(require_role("Admin"))):
-    """Trigger CISA KEV + NVD recent sync."""
-    from app.nvd_service import sync_cisa_kev, sync_nvd_recent
-    kev = sync_cisa_kev(db)
-    nvd = sync_nvd_recent(db, days_back=3)
-    return {"cisa_kev": kev, "nvd_recent": nvd}
+@router.post("/cve/sync", status_code=202)
+async def sync_cve_feeds(
+    background_tasks: BackgroundTasks,
+    days_back: int = 7,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_role("Admin")),
+):
+    """Trigger a background NVD 2.0 CVE feed sync.
+
+    Accepts an optional `days_back` query param (default 7) that controls how
+    far back in publication date to pull.  Returns 202 immediately; the sync
+    runs in the background.  Poll GET /api/vuln/cve/sync/status for progress.
+    """
+    from app.nvd_service import sync_nvd_feed
+
+    if nvd_service.get_sync_status()["in_progress"]:
+        raise HTTPException(409, "A CVE sync is already in progress")
+
+    background_tasks.add_task(
+        sync_nvd_feed,
+        db=db,
+        days_back=days_back,
+        organization_id=user.organization_id,
+    )
+    return {
+        "status": "accepted",
+        "message": f"CVE feed sync started for the last {days_back} day(s). Poll /api/vuln/cve/sync/status for updates.",
+    }
+
+
+@router.get("/cve/sync/status")
+def cve_sync_status(_u: User = Depends(current_user)):
+    """Return the last CVE feed sync timestamp and counts (in-memory, resets on restart)."""
+    return nvd_service.get_sync_status()
 
 
 # ── Vulnerability exceptions / waivers ───────────────────────────────────────

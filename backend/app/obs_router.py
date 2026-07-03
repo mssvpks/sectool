@@ -165,7 +165,7 @@ def search_logs(
     asset_id: int | None = None,
     hours: int = 24,
     limit: int = 200,
-    offset: int = 0,
+    skip: int = 0,
     db: Session = Depends(get_db),
     user: User = Depends(current_user),
 ):
@@ -174,7 +174,7 @@ def search_logs(
         select(LogEntry)
         .where(LogEntry.organization_id == user.organization_id, LogEntry.timestamp >= since)
         .order_by(desc(LogEntry.timestamp))
-        .limit(limit).offset(offset)
+        .offset(skip).limit(limit)
     )
     if level:
         stmt = stmt.where(LogEntry.level == level.upper())

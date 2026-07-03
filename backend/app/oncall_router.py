@@ -1,6 +1,7 @@
 """On-Call Scheduling & Escalation router."""
 
 import json
+import logging
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -10,6 +11,8 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import OncallEscalationPolicy, OncallLayer, OncallOverride, OncallPage, OncallSchedule, User
 from app.security import current_user, require_role
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/oncall", tags=["On-Call"])
 _analyst = require_role("Admin", "Analyst")
@@ -55,8 +58,10 @@ def _page_out(pg: OncallPage) -> dict:
     return {
         "id": pg.id, "schedule_id": pg.schedule_id, "title": pg.title,
         "severity": pg.severity, "body": pg.body, "notified_user": pg.notified_user,
-        "status": pg.status, "acknowledged_at": pg.acknowledged_at,
+        "status": pg.status, "escalation_level": pg.escalation_level,
+        "acknowledged_at": pg.acknowledged_at,
         "resolved_at": pg.resolved_at, "created_at": pg.created_at,
+        "escalation_policy_id": pg.escalation_policy_id,
     }
 
 
@@ -82,7 +87,102 @@ def _who_is_oncall(schedule_id: int, db: Session) -> str | None:
     users = json.loads(layer.users_json or "[]")
     if not users:
         return None
-    return users[layer.current_index % len(users)]
+    return _oncall_from_layer(layer, users, now)
+
+
+def _oncall_from_layer(layer: OncallLayer, users: list, now: datetime) -> str | None:
+    """Compute which user in the rotation is on-call right now using time-based slot."""
+    if not users:
+        return None
+    # Determine rotation interval in hours from rotation_type
+    rotation_type = (layer.rotation_type or "weekly").lower()
+    if rotation_type == "daily":
+        interval_hours = 24
+    elif rotation_type == "weekly":
+        interval_hours = 168  # 7 * 24
+    else:
+        # custom or unknown — fall through to current_index
+        return users[layer.current_index % len(users)]
+
+    # Use layer creation time as the epoch for the rotation
+    layer_start = layer.created_at
+    if layer_start is None:
+        return users[layer.current_index % len(users)]
+    # Ensure both datetimes are timezone-aware for subtraction
+    if layer_start.tzinfo is None:
+        layer_start = layer_start.replace(tzinfo=timezone.utc)
+    elapsed_seconds = (now - layer_start).total_seconds()
+    if elapsed_seconds < 0:
+        elapsed_seconds = 0
+    slot = int(elapsed_seconds / (interval_hours * 3600)) % len(users)
+    return users[slot]
+
+
+def _get_oncall_for_policy_step(
+    policy: OncallEscalationPolicy,
+    step_index: int,
+    org_schedule_id: int | None,
+    db: Session,
+) -> str | None:
+    """
+    Given an escalation policy and a step index, return the email to notify.
+
+    Each step in steps_json may have:
+      - {"schedule_id": <int>}  — notify whoever is on-call for that schedule
+      - {"user": "<email>"}     — notify a specific user directly
+      - {}                      — fall back to the org's default schedule
+    """
+    steps = json.loads(policy.steps_json or "[]")
+    if not steps:
+        # No steps defined — use the schedule passed in
+        if org_schedule_id:
+            return _who_is_oncall(org_schedule_id, db)
+        return None
+
+    # Clamp step_index to valid range
+    step_index = step_index % len(steps) if steps else 0
+    step = steps[step_index] if step_index < len(steps) else steps[-1]
+
+    if "user" in step:
+        return step["user"]
+    sid = step.get("schedule_id") or org_schedule_id
+    if sid:
+        return _who_is_oncall(int(sid), db)
+    return None
+
+
+def _fallback_admin_email(org_id: int, db: Session) -> str | None:
+    """Return the email of the first active admin in the org, as a last-resort assignee."""
+    admin = db.scalar(
+        select(User).where(
+            User.organization_id == org_id,
+            User.role == "Admin",
+            User.is_active.is_(True),
+        ).order_by(User.id)
+    )
+    return admin.email if admin else None
+
+
+def _notify_page(notified_email: str | None, page: OncallPage) -> None:
+    """Send an email notification for a page. Logs if SMTP is not configured."""
+    if not notified_email:
+        logger.info("[oncall] Page %d has no target — skipping notification", page.id)
+        return
+    try:
+        from app.notification_service import send_alert_email
+        subject = f"[{page.severity.upper()}] On-Call Page: {page.title}"
+        body = (
+            f"You have been paged (level {page.escalation_level}).\n\n"
+            f"Title: {page.title}\n"
+            f"Severity: {page.severity}\n"
+            f"Status: {page.status}\n"
+        )
+        if page.body:
+            body += f"\nDetails:\n{page.body}\n"
+        send_alert_email(subject=subject, body=body, to_email=notified_email)
+        logger.info("[oncall] Page %d notification sent to %s", page.id, notified_email)
+    except Exception as exc:
+        logger.warning("[oncall] Failed to send page notification to %s: %s", notified_email, exc)
 
 
 # ── Escalation Policies ───────────────────────────────────────────────────────
@@ -322,22 +422,57 @@ def list_pages(
 @router.post("/pages", status_code=201)
 def fire_page(payload: dict, db: Session = Depends(get_db), user: User = Depends(_analyst)):
     schedule_id = payload.get("schedule_id")
-    notified = None
-    if schedule_id:
+    policy_id = payload.get("escalation_policy_id")
+
+    # Resolve escalation policy: explicit > schedule's policy > first org policy
+    policy: OncallEscalationPolicy | None = None
+    if policy_id:
+        policy = db.get(OncallEscalationPolicy, policy_id)
+    if policy is None and schedule_id:
+        sched = db.get(OncallSchedule, schedule_id)
+        if sched and sched.escalation_policy_id:
+            policy = db.get(OncallEscalationPolicy, sched.escalation_policy_id)
+            policy_id = sched.escalation_policy_id
+    if policy is None:
+        policy = db.scalar(
+            select(OncallEscalationPolicy)
+            .where(OncallEscalationPolicy.organization_id == user.organization_id)
+            .order_by(OncallEscalationPolicy.id)
+        )
+        if policy:
+            policy_id = policy.id
+
+    # Determine who to notify (step 0 of policy, or current on-call for the schedule)
+    notified: str | None = None
+    if policy:
+        notified = _get_oncall_for_policy_step(policy, 0, schedule_id, db)
+    elif schedule_id:
         notified = _who_is_oncall(schedule_id, db)
+
+    # Last-resort: first admin in the org
+    if not notified:
+        notified = _fallback_admin_email(user.organization_id, db)
+        if notified:
+            logger.info("[oncall] No schedule/policy found — paging org admin %s", notified)
+
     pg = OncallPage(
         organization_id=user.organization_id,
         schedule_id=schedule_id,
-        escalation_policy_id=payload.get("escalation_policy_id"),
+        escalation_policy_id=policy_id,
         title=payload.get("title", "Alert"),
         severity=payload.get("severity", "critical"),
         body=payload.get("body"),
         notified_user=notified or payload.get("notified_user"),
-        status="fired",
+        status="triggered",
+        escalation_level=0,
     )
     db.add(pg)
     db.commit()
     db.refresh(pg)
+
+    # Send notification after commit so page.id is available
+    _notify_page(pg.notified_user, pg)
+
     return _page_out(pg)
 
 
@@ -353,6 +488,80 @@ def update_page(page_id: int, payload: dict, db: Session = Depends(get_db), user
     if new_status == "resolved" and not pg.resolved_at:
         pg.resolved_at = now
     pg.status = new_status
+    db.commit()
+    db.refresh(pg)
+    return _page_out(pg)
+
+
+@router.post("/pages/{page_id}/escalate")
+def escalate_page(page_id: int, db: Session = Depends(get_db), user: User = Depends(_analyst)):
+    """Advance the page to the next escalation level and notify the next on-call person."""
+    pg = db.get(OncallPage, page_id)
+    if not pg or pg.organization_id != user.organization_id:
+        raise HTTPException(404)
+    if pg.status in ("acknowledged", "resolved"):
+        raise HTTPException(400, f"Cannot escalate a page in '{pg.status}' state")
+
+    # Resolve the escalation policy
+    policy: OncallEscalationPolicy | None = None
+    if pg.escalation_policy_id:
+        policy = db.get(OncallEscalationPolicy, pg.escalation_policy_id)
+
+    next_level = pg.escalation_level + 1
+
+    if policy:
+        steps = json.loads(policy.steps_json or "[]")
+        total_steps = len(steps)
+        if total_steps > 0 and next_level >= total_steps:
+            # Check if we should repeat
+            repeat_count = policy.repeat_count or 0
+            max_level = total_steps * (repeat_count + 1)
+            if next_level >= max_level:
+                raise HTTPException(400, "Escalation policy has no further levels to escalate to")
+        notified = _get_oncall_for_policy_step(policy, next_level, pg.schedule_id, db)
+    else:
+        # No policy — keep notifying whoever is on-call for the schedule
+        notified = _who_is_oncall(pg.schedule_id, db) if pg.schedule_id else None
+        if not notified:
+            notified = _fallback_admin_email(user.organization_id, db)
+
+    pg.escalation_level = next_level
+    pg.notified_user = notified or pg.notified_user
+    pg.status = "triggered"
+    db.commit()
+    db.refresh(pg)
+
+    _notify_page(pg.notified_user, pg)
+    return _page_out(pg)
+
+
+@router.post("/pages/{page_id}/acknowledge")
+def acknowledge_page(page_id: int, db: Session = Depends(get_db), user: User = Depends(_analyst)):
+    """Acknowledge the page — sets status to 'acknowledged' and records the timestamp."""
+    pg = db.get(OncallPage, page_id)
+    if not pg or pg.organization_id != user.organization_id:
+        raise HTTPException(404)
+    if pg.status == "resolved":
+        raise HTTPException(400, "Cannot acknowledge a resolved page")
+    now = datetime.now(timezone.utc)
+    pg.status = "acknowledged"
+    if not pg.acknowledged_at:
+        pg.acknowledged_at = now
+    db.commit()
+    db.refresh(pg)
+    return _page_out(pg)
+
+
+@router.post("/pages/{page_id}/resolve")
+def resolve_page(page_id: int, db: Session = Depends(get_db), user: User = Depends(_analyst)):
+    """Resolve the page — sets status to 'resolved' and records the timestamp."""
+    pg = db.get(OncallPage, page_id)
+    if not pg or pg.organization_id != user.organization_id:
+        raise HTTPException(404)
+    now = datetime.now(timezone.utc)
+    pg.status = "resolved"
+    if not pg.resolved_at:
+        pg.resolved_at = now
     db.commit()
     db.refresh(pg)
     return _page_out(pg)

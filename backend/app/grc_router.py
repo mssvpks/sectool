@@ -306,6 +306,8 @@ class AssessmentCreate(BaseModel):
 def list_risks(
     status: str | None = None,
     category: str | None = None,
+    skip: int = 0,
+    limit: int = 50,
     db: Session = Depends(get_db),
     user: User = Depends(_analyst),
 ) -> list[dict]:
@@ -314,7 +316,7 @@ def list_risks(
         q = q.where(GrcRisk.status == status)
     if category:
         q = q.where(GrcRisk.category == category)
-    q = q.order_by(GrcRisk.risk_score.desc())
+    q = q.order_by(GrcRisk.risk_score.desc()).offset(skip).limit(limit)
     risks = db.scalars(q).all()
     return [_risk_out(r) for r in risks]
 
@@ -424,13 +426,15 @@ def _risk_out(r: GrcRisk) -> dict:
 @router.get("/policies")
 def list_policies(
     status: str | None = None,
+    skip: int = 0,
+    limit: int = 50,
     db: Session = Depends(get_db),
     user: User = Depends(_analyst),
 ) -> list[dict]:
     q = select(GrcPolicy).where(GrcPolicy.organization_id == user.organization_id)
     if status:
         q = q.where(GrcPolicy.status == status)
-    q = q.order_by(GrcPolicy.title)
+    q = q.order_by(GrcPolicy.title).offset(skip).limit(limit)
     return [_policy_out(p) for p in db.scalars(q).all()]
 
 
@@ -682,10 +686,10 @@ def _ctrl_out(c: GrcControl) -> dict:
 # ── Audit Management ──────────────────────────────────────────────────────────
 
 @router.get("/audits")
-def list_audits(db: Session = Depends(get_db), user: User = Depends(_analyst)) -> list[dict]:
+def list_audits(skip: int = 0, limit: int = 50, db: Session = Depends(get_db), user: User = Depends(_analyst)) -> list[dict]:
     audits = db.scalars(
         select(GrcAudit).where(GrcAudit.organization_id == user.organization_id)
-        .order_by(GrcAudit.created_at.desc())
+        .order_by(GrcAudit.created_at.desc()).offset(skip).limit(limit)
     ).all()
     return [_audit_out(a) for a in audits]
 

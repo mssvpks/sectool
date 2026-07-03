@@ -16,6 +16,7 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from sqlalchemy import desc, func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -178,6 +179,22 @@ def evaluate_rules(db: Session, asset: Asset, point: TelemetryPoint) -> None:
                     )
                 except Exception as exc:
                     logger.warning("Notification failed: %s", exc)
+            # Notify Slack and other active integrations
+            try:
+                from app.integration_router import notify_integrations
+                notify_integrations(
+                    org_id=asset.organization_id,
+                    event_type="alert",
+                    payload={
+                        "title": rule.name,
+                        "severity": rule.severity,
+                        "details": details,
+                        "asset_hostname": asset.hostname,
+                    },
+                    db=db,
+                )
+            except Exception as exc:
+                logger.warning("Integration notification failed: %s", exc)
 
 
 def validate_agent_token(db: Session, token: str | None) -> AgentEnrollmentKey:
@@ -270,8 +287,8 @@ def overview(user: User = Depends(current_user), db: Session = Depends(get_db)) 
 
 
 @app.get("/api/assets", response_model=list[AssetRead])
-def list_assets(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return list(db.scalars(select(Asset).where(Asset.organization_id == user.organization_id).order_by(desc(Asset.last_seen))).all())
+def list_assets(skip: int = 0, limit: int = 50, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return list(db.scalars(select(Asset).where(Asset.organization_id == user.organization_id).order_by(desc(Asset.last_seen)).offset(skip).limit(limit)).all())
 
 
 @app.post("/api/assets", response_model=AssetRead)
@@ -347,18 +364,24 @@ def agent_check_in(
     now = datetime.now(timezone.utc)
     asset = db.scalar(select(Asset).where(Asset.hostname == payload.hostname, Asset.organization_id == key.organization_id))
     if asset is None:
-        asset = Asset(
-            organization_id=key.organization_id, hostname=payload.hostname, ip_address=payload.ip_address,
-            os_name=payload.os_name, owner="Agent enrolled", environment="Production",
-            criticality="Medium", agent_status="Online", last_seen=now,
-        )
-        db.add(asset)
-        db.flush()
-    else:
-        asset.ip_address = payload.ip_address
-        asset.os_name = payload.os_name
-        asset.agent_status = "Online"
-        asset.last_seen = now
+        try:
+            with db.begin_nested():
+                asset = Asset(
+                    organization_id=key.organization_id, hostname=payload.hostname, ip_address=payload.ip_address,
+                    os_name=payload.os_name, owner="Agent enrolled", environment="Production",
+                    criticality="Medium", agent_status="Online", last_seen=now,
+                )
+                db.add(asset)
+                db.flush()
+        except IntegrityError:
+            # Another concurrent check-in created the asset first — re-fetch it
+            asset = db.scalar(select(Asset).where(Asset.hostname == payload.hostname, Asset.organization_id == key.organization_id))
+    if asset is None:
+        raise HTTPException(500, "Failed to create or retrieve asset")
+    asset.ip_address = payload.ip_address
+    asset.os_name = payload.os_name
+    asset.agent_status = "Online"
+    asset.last_seen = now
 
     point = TelemetryPoint(
         asset_id=asset.id, cpu_percent=payload.cpu_percent, memory_percent=payload.memory_percent,
@@ -538,8 +561,8 @@ def list_findings(user: User = Depends(current_user), db: Session = Depends(get_
 
 
 @app.get("/api/software", response_model=list[SoftwareRead])
-def list_software(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return list(db.scalars(select(SoftwarePackage).join(Asset).where(Asset.organization_id == user.organization_id).order_by(SoftwarePackage.name)).all())
+def list_software(skip: int = 0, limit: int = 50, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return list(db.scalars(select(SoftwarePackage).join(Asset).where(Asset.organization_id == user.organization_id).order_by(SoftwarePackage.name).offset(skip).limit(limit)).all())
 
 
 @app.post("/api/vulnerabilities/match", response_model=list[FindingRead])
@@ -575,7 +598,7 @@ def match_vulnerabilities(user: User = Depends(require_role("Admin", "Analyst"))
 
 
 @app.get("/api/alerts", response_model=list[AlertRead])
-def list_alerts(user: User = Depends(current_user), db: Session = Depends(get_db)):
+def list_alerts(skip: int = 0, limit: int = 50, user: User = Depends(current_user), db: Session = Depends(get_db)):
     from sqlalchemy import or_
     hostnames = select(Asset.hostname).where(Asset.organization_id == user.organization_id)
     return list(db.scalars(
@@ -584,7 +607,7 @@ def list_alerts(user: User = Depends(current_user), db: Session = Depends(get_db
                 Alert.organization_id == user.organization_id,
                 Alert.asset_hostname.in_(hostnames),
             )
-        ).order_by(desc(Alert.created_at))
+        ).order_by(desc(Alert.created_at)).offset(skip).limit(limit)
     ).all())
 
 
@@ -630,8 +653,8 @@ def delete_rule(rule_id: int, user: User = Depends(require_role("Admin")), db: S
 
 
 @app.get("/api/incidents", response_model=list[IncidentRead])
-def list_incidents(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return list(db.scalars(select(Incident).where(Incident.organization_id == user.organization_id).order_by(desc(Incident.created_at))).all())
+def list_incidents(skip: int = 0, limit: int = 50, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return list(db.scalars(select(Incident).where(Incident.organization_id == user.organization_id).order_by(desc(Incident.created_at)).offset(skip).limit(limit)).all())
 
 
 @app.post("/api/incidents", response_model=IncidentRead)
