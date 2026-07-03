@@ -2,8 +2,12 @@ __pycache__/
 *.py[cod]
 *.db
 .venv/
+venv/
 .env
 backend/.env
+
+# Standalone CIS Auditor reference project — kept local, not part of the platform
+cis-auditor/
 node_modules/
 dist/
 *.tsbuildinfo
